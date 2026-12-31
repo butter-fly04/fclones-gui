@@ -1,6 +1,6 @@
 [package]
 name = "fclones-gui"
-version = "0.2.0"
+version = "0.3.0"
 description = "Interactive duplicate file remover"
 authors = ["Piotr Kołaczkowski <pkolaczk@gmail.com>"]
 homepage = "https://github.com/pkolaczk/fclones-gui"
@@ -22,3 +22,4 @@ rand = "0.8"
 rayon = "1.6"
 relm4 = { version = "0.5", features = ["macros", "libadwaita"] }
 relm4-components = "0.5"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }

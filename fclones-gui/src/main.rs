@@ -11,6 +11,7 @@ mod file_group_item;
 mod file_item;
 mod group_worker;
 mod input;
+mod preview;
 mod progress;
 
 fn main() {

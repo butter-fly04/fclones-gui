@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -24,6 +24,7 @@ use crate::app::AppMsg;
 use crate::dir_chooser::choose_dir;
 use crate::file_group_item::FileGroupItem;
 use crate::file_item::FileItem;
+use crate::preview::PreviewPanel;
 
 pub struct DuplicatesPageModel {
     files: gtk::TreeListModel,
@@ -36,6 +37,17 @@ pub struct DuplicatesPageModel {
     last_chosen_directory: Rc<RefCell<Option<PathBuf>>>,
     dedupe_op: DedupeOp,
     tree_model_extend_reverses_order: bool,
+    /// changes whenever files leave the list
+    removals: u64,
+    usage: Cell<Option<Usage>>,
+}
+
+/// Space taken by the listed duplicates.
+#[derive(Clone, Copy, Default)]
+struct Usage {
+    groups: usize,
+    on_disk: u64,
+    reclaimable: u64,
 }
 
 impl DuplicatesPageModel {
@@ -53,6 +65,8 @@ impl DuplicatesPageModel {
             last_chosen_directory: Rc::new(RefCell::new(None)),
             dedupe_op: DedupeOp::Remove,
             tree_model_extend_reverses_order: Self::tree_model_extend_reverses_order(),
+            removals: 0,
+            usage: Cell::new(None),
         }
     }
 
@@ -68,7 +82,40 @@ impl DuplicatesPageModel {
         tree.child_row(0).unwrap().item().unwrap() != v1
     }
 
+    /// Hard links to the same data are counted once.
+    fn usage(&self) -> Usage {
+        if let Some(usage) = self.usage.get() {
+            return usage;
+        }
+        let mut usage = Usage::default();
+        let mut seen = HashSet::new();
+        let store = self.root_store();
+        for i in 0..store.n_items() {
+            let group: FileGroupItem = store.item(i).unwrap().downcast().unwrap();
+            let mut group_bytes = 0;
+            let mut largest = 0;
+            for file in group.files().iter() {
+                let (dev, ino, bytes) = file.disk();
+                if seen.insert((dev, ino)) {
+                    group_bytes += bytes;
+                    largest = largest.max(bytes);
+                }
+            }
+            usage.groups += 1;
+            usage.on_disk += group_bytes;
+            usage.reclaimable += group_bytes - largest;
+        }
+        self.usage.set(Some(usage));
+        usage
+    }
+
+    fn files_removed(&mut self) {
+        self.removals += 1;
+        self.usage.set(None);
+    }
+
     pub fn clear_files(&mut self) {
+        self.files_removed();
         self.root_store().remove_all();
         self.total_count = 0;
         self.total_size = FileLen(0);
@@ -87,6 +134,7 @@ impl DuplicatesPageModel {
             .into_iter()
             .enumerate()
             .map(|(id, g)| FileGroupItem::new(start_id + id, g));
+        self.usage.set(None);
         self.total_count += count;
         self.total_size += size;
 
@@ -100,6 +148,7 @@ impl DuplicatesPageModel {
     }
 
     pub(crate) fn remove_files(&mut self, position: u32, paths: &[Path]) {
+        self.files_removed();
         let paths = paths.iter().collect::<BTreeSet<_>>();
         let row = self.files.child_row(position).unwrap();
         row.item()
@@ -139,6 +188,7 @@ impl DuplicatesPageModel {
         self.total_count -= group.files().len();
         self.total_size -= group.total_size();
         self.root_store().remove(position);
+        self.files_removed();
     }
 
     /// Selects or unselects the file at given table row
@@ -351,6 +401,9 @@ pub struct DuplicatesPageWidgets {
     prev_page_btn: gtk::Button,
     deduplicate_btn: adw::SplitButton,
     selection_priority: gtk::DropDown,
+    preview: Rc<PreviewPanel>,
+    usage_label: gtk::Label,
+    seen_removals: Cell<u64>,
 }
 
 const SELECTION_PRIORITIES: [(&str, fclones::Priority); 10] = [
@@ -529,10 +582,30 @@ impl DuplicatesPageWidgets {
         status_box.append(&gtk::Separator::default());
         status_box.append(&selection_stats);
 
+        let preview = Rc::new(PreviewPanel::new());
+        let paned = gtk::Paned::new(gtk::Orientation::Horizontal);
+        paned.set_start_child(Some(&duplicates_scroll));
+        paned.set_end_child(Some(&preview.root));
+        paned.set_resize_end_child(false);
+        paned.set_shrink_start_child(false);
+        paned.set_shrink_end_child(false);
+
+        let usage_label = gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .margin_start(12)
+            .margin_end(12)
+            .margin_top(8)
+            .margin_bottom(8)
+            .build();
+        usage_label.add_css_class("heading");
+
         let root = gtk::Box::builder()
             .orientation(gtk::Orientation::Vertical)
             .build();
-        root.append(&duplicates_scroll);
+        root.append(&usage_label);
+        root.append(&gtk::Separator::default());
+        root.append(&paned);
         root.append(&gtk::Separator::default());
         root.append(&status_box);
 
@@ -550,6 +623,9 @@ impl DuplicatesPageWidgets {
             selection_stats,
             modified_col: modified_column,
             selection_priority,
+            preview,
+            usage_label,
+            seen_removals: Cell::new(0),
         }
     }
 
@@ -562,23 +638,28 @@ impl DuplicatesPageWidgets {
             .set_factory(Some(&checkbox_factory(sender.clone())));
 
         self.files.set_model(Some(&model.file_selection));
-        self.files
-            .connect_activate(glib::clone!(@strong sender => move |list_view, position| {
-                let row = list_view
-                    .model()
-                    .unwrap()
-                    .item(position)
-                    .unwrap()
-                    .downcast::<gtk::TreeListRow>()
-                    .unwrap();
-                row.set_expanded(!row.is_expanded());
-                if let Ok(file) = row.item().unwrap().downcast::<FileItem>() {
-                    sender.send(AppMsg::ToggleFileSelection(
-                        row.position(),
-                        !file.selected(),
-                    )).unwrap();
-                };
-            }));
+        let preview = self.preview.clone();
+        self.files.connect_activate(move |list_view, position| {
+            let row = list_view
+                .model()
+                .unwrap()
+                .item(position)
+                .unwrap()
+                .downcast::<gtk::TreeListRow>()
+                .unwrap();
+            let group_row = if row.item().unwrap().is::<FileItem>() {
+                row.parent().unwrap()
+            } else {
+                row
+            };
+            let group: FileGroupItem = group_row.item().unwrap().downcast().unwrap();
+            let paths = group
+                .files()
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect();
+            preview.show(&format!("Group {}", group.id() + 1), paths);
+        });
 
         self.prev_page_btn
             .connect_clicked(glib::clone!(@strong sender => move |_|
@@ -757,6 +838,17 @@ impl DuplicatesPageWidgets {
     }
 
     pub fn update(&self, model: &DuplicatesPageModel) {
+        if self.seen_removals.replace(model.removals) != model.removals {
+            self.preview.hide();
+        }
+        let usage = model.usage();
+        self.usage_label.set_label(&format!(
+            "Duplicated files use {} on disk in {} {}. Keeping one copy of each would free {}.",
+            fclones::FileLen(usage.on_disk),
+            usage.groups,
+            if usage.groups == 1 { "group" } else { "groups" },
+            fclones::FileLen(usage.reclaimable),
+        ));
         let file_stats = format!(
             "Total {} in {} {}",
             model.total_size,

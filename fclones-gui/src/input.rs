@@ -19,6 +19,7 @@ pub struct InputPageModel {
     current_dir: Rc<RefCell<Option<PathBuf>>>,
     input_paths: gio::ListStore,
     input_paths_selection: gtk::SingleSelection,
+    ignored_paths: gio::ListStore,
     // Search options:
     hidden_files: Rc<Cell<bool>>,
     respect_ignore: Rc<Cell<bool>>,
@@ -44,6 +45,7 @@ impl InputPageModel {
             current_dir: Rc::new(RefCell::new(None)),
             input_paths,
             input_paths_selection,
+            ignored_paths: gio::ListStore::new(gtk::StringObject::static_type()),
             hidden_files: Rc::new(Cell::new(false)),
             respect_ignore: Rc::new(Cell::new(false)),
             follow_links: Rc::new(Cell::new(false)),
@@ -103,6 +105,7 @@ impl InputPageModel {
             name_patterns: self.name_patterns(),
             no_ignore: !self.respect_ignore.get(),
             regex: false,
+            exclude_patterns: self.exclude_patterns(),
             ..Default::default()
         }
     }
@@ -112,6 +115,14 @@ impl InputPageModel {
             .iter::<gtk::StringObject>()
             .unwrap()
             .map(|p| fclones::Path::from(p.unwrap().string().as_str()))
+            .collect()
+    }
+
+    fn exclude_patterns(&self) -> Vec<String> {
+        self.ignored_paths
+            .iter::<gtk::StringObject>()
+            .unwrap()
+            .map(|p| exclude_pattern(p.unwrap().string().as_str()))
             .collect()
     }
 
@@ -132,6 +143,8 @@ pub struct InputPageWidgets {
     find_duplicates: gtk::Button,
     input_list: gtk::ListView,
     add_input_path: gtk::Button,
+    ignored_list: gtk::ListBox,
+    add_ignored_path: gtk::Button,
     hidden_files: gtk::Switch,
     respect_ignore: gtk::Switch,
     follow_links: gtk::Switch,
@@ -179,6 +192,29 @@ impl InputPageWidgets {
             .header_suffix(&add_input_path)
             .build();
         input_list_group.add(&input_list);
+
+        let ignored_list = gtk::ListBox::builder()
+            .selection_mode(gtk::SelectionMode::None)
+            .build();
+        ignored_list.add_css_class("boxed-list");
+        let placeholder = gtk::Label::new(Some("No ignored directories"));
+        placeholder.add_css_class("dim-label");
+        placeholder.set_margin_all(8);
+        ignored_list.set_placeholder(Some(&placeholder));
+        let add_ignored_path = gtk::Button::builder()
+            .child(
+                &adw::ButtonContent::builder()
+                    .label("Add")
+                    .icon_name("list-add-symbolic")
+                    .build(),
+            )
+            .has_frame(false)
+            .build();
+        let ignored_group = adw::PreferencesGroup::builder()
+            .title("Directories to ignore")
+            .header_suffix(&add_ignored_path)
+            .build();
+        ignored_group.add(&ignored_list);
 
         let scan_preferences_group = adw::PreferencesGroup::builder()
             .title("Scan options")
@@ -261,6 +297,7 @@ impl InputPageWidgets {
         let root = gtk::Box::new(gtk::Orientation::Vertical, 20);
         root.set_margin_all(20);
         root.append(&input_list_group);
+        root.append(&ignored_group);
         root.append(&preferences_columns);
 
         InputPageWidgets {
@@ -270,6 +307,8 @@ impl InputPageWidgets {
             header,
             find_duplicates,
             add_input_path,
+            ignored_list,
+            add_ignored_path,
             hidden_files,
             respect_ignore: no_ignore,
             follow_links,
@@ -370,6 +409,47 @@ impl InputPageWidgets {
             );
         }));
 
+        let ignored = model.ignored_paths.clone();
+        self.ignored_list.bind_model(Some(&model.ignored_paths), move |item| {
+            let path = item.downcast_ref::<gtk::StringObject>().unwrap().string();
+            let label = gtk::Label::builder()
+                .label(&path)
+                .xalign(0.0)
+                .hexpand(true)
+                .ellipsize(gtk::pango::EllipsizeMode::Middle)
+                .build();
+            let remove = gtk::Button::builder()
+                .has_frame(false)
+                .tooltip_text("Remove")
+                .icon_name("list-remove-symbolic")
+                .build();
+            let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            row.set_margin_start(12);
+            row.set_margin_end(6);
+            row.append(&label);
+            row.append(&remove);
+            let ignored = ignored.clone();
+            let item = item.clone();
+            remove.connect_clicked(move |_| {
+                if let Some(pos) = ignored.find(&item) {
+                    ignored.remove(pos);
+                }
+            });
+            row.upcast()
+        });
+        let ignored = model.ignored_paths.clone();
+        self.add_ignored_path.connect_clicked(glib::clone!(
+            @strong current_dir,
+            @strong self.window as window => move |_|
+        {
+            let ignored = ignored.clone();
+            choose_dir(&window, current_dir.borrow().clone(), false, move |paths| {
+                for path in paths {
+                    ignored.append(&gtk::StringObject::new(&path.to_string_lossy()));
+                }
+            });
+        }));
+
         self.min_size
             .on_change(glib::clone!(@strong sender => move |value|
                 sender.send(AppMsg::SetMinSize(value)).unwrap()
@@ -395,6 +475,19 @@ impl InputPageWidgets {
         self.find_duplicates
             .set_sensitive(model.input_paths.n_items() > 0);
     }
+}
+
+/// Builds a glob matching everything inside `dir`, treating the directory name literally.
+fn exclude_pattern(dir: &str) -> String {
+    let mut pattern = String::new();
+    for c in dir.trim_end_matches('/').chars() {
+        if c.is_ascii_punctuation() && c != '/' {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern.push_str("/**");
+    pattern
 }
 
 fn add_bool_preference(title: &str, subtitle: &str, list_box: &gtk::ListBox) -> gtk::Switch {
@@ -510,4 +603,36 @@ fn edit_input_path(
             ))
             .unwrap()
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::exclude_pattern;
+    use std::fs;
+
+    #[test]
+    fn ignored_directories_are_not_scanned() {
+        let root = std::env::temp_dir().join(format!("fclones-gui-test-{}", std::process::id()));
+        let ignored = root.join("skip [1] (a|b) *?{x} +@!");
+        let sibling = root.join("skip [1] (a|b) *?{x} +@!-kept");
+        for dir in [&ignored.join("nested"), &sibling] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(root.join("a"), "same").unwrap();
+        fs::write(sibling.join("b"), "same").unwrap();
+        fs::write(ignored.join("c"), "same").unwrap();
+        fs::write(ignored.join("nested/d"), "same").unwrap();
+
+        let config = fclones::config::GroupConfig {
+            paths: vec![fclones::Path::from(root.as_path())],
+            exclude_patterns: vec![exclude_pattern(ignored.to_str().unwrap())],
+            ..Default::default()
+        };
+        let log = fclones::log::StdLog::new();
+        let groups = fclones::group_files(&config, &log).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].files.len(), 2);
+    }
 }

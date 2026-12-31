@@ -1,4 +1,5 @@
 use std::cell::{Cell, Ref};
+use std::os::unix::fs::MetadataExt;
 use std::time::SystemTime;
 
 use fclones::PathAndMetadata;
@@ -20,6 +21,8 @@ mod imp {
     pub struct FileItem {
         pub inner: RefCell<Option<PathAndMetadata>>,
         pub selected: Cell<bool>,
+        /// device, inode and allocated bytes
+        pub disk: Cell<(u64, u64, u64)>,
     }
 
     #[glib::object_subclass]
@@ -74,12 +77,19 @@ impl FileItem {
     pub fn new(f: fclones::PathAndMetadata) -> Self {
         let obj: Self = Object::new(&[]);
         let imp = obj.imp();
+        if let Ok(m) = std::fs::symlink_metadata(f.path.to_path_buf()) {
+            imp.disk.set((m.dev(), m.ino(), m.blocks() * 512));
+        }
         imp.inner.replace(Some(f));
         obj
     }
 
     pub fn selected(&self) -> bool {
         self.imp().selected.get()
+    }
+
+    pub fn disk(&self) -> (u64, u64, u64) {
+        self.imp().disk.get()
     }
 
     pub fn len(&self) -> fclones::FileLen {
