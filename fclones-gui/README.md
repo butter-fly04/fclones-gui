@@ -1,5 +1,8 @@
+**This fork add additional features like ignore folders and file previews**
+
 GUI for [fclones](https://github.com/pkolaczk/fclones)
 =======================
+
 **Fast interactive duplicate file finder and remover**
 
 [![CircleCI](https://circleci.com/gh/pkolaczk/fclones-gui.svg?style=shield)](https://circleci.com/gh/pkolaczk/fclones-gui)
